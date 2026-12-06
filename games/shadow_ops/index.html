@@ -76,7 +76,7 @@
 </head>
 <body>
 <div id="app">
-  <h1>暗影行动 · 肃清协议 <span>／ 原型 v0.1 — 地形 · 视野 · AP</span></h1>
+  <h1>暗影行动 · 肃清协议 <span>／ 单人实验版 v0.2 — 地形 · 视野 · AP</span></h1>
 
   <div id="stage"><canvas id="board"></canvas></div>
 
@@ -109,7 +109,8 @@
   <div class="hint">
     点击棋子选中 → 点击格子移动（AP 自动扣除，办公室杂物格 2AP）。<br>
     视野 = 从棋子向外数 <b>5</b> 格。红区是敌人视野，踩进去会涨警戒。<br>
-    两名特工必须<b>都站上目标点</b>才算完成任务。
+    <b>活着的</b>特工都站上目标点就算撤离；倒下的人不参与判定。<br>
+    想要完整的 45×31 任务关和联机，去 <b>online.html</b>。
   </div>
 </div>
 
@@ -154,6 +155,8 @@ let agents = [];     // 玩家
 let enemies = [];    // 敌人
 let objective = null;
 let alertLevel = 0;
+let over = false;       // 终局锁：胜利或失败之后不再接受操作
+let result = null;      // 'win' | 'lose'
 let turn = 1;
 let selected = 0;    // 当前选中的特工
 let ghostPath = null;      // 预览路径
@@ -277,6 +280,8 @@ function visionSet(x, y, r) {
 function newGame() {
   const spawns = genMap();
   alertLevel = 0;
+  over = false;
+  result = null;
   turn = 1;
   selected = 0;
   ghostPath = null;
@@ -473,6 +478,14 @@ function updateHUD() {
   document.getElementById('turnVal').textContent = turn;
   document.getElementById('cardA').classList.toggle('active', selected === 0);
   document.getElementById('cardB').classList.toggle('active', selected === 1);
+  // 终局之后把按钮按灰，免得以为还能接着玩
+  const btn = document.getElementById('endTurn');
+  if (btn) {
+    btn.disabled = over;
+    btn.textContent = over
+      ? (result === 'win' ? '任务完成（R 重开）' : '行动失败（R 重开）')
+      : '结算回合 (空格)';
+  }
 }
 
 function log(msg, keep) {
@@ -504,11 +517,15 @@ function cellFromEvent(ev) {
 canvas.addEventListener('click', ev => {
   const c = cellFromEvent(ev);
   if (!c) return;
+  if (over) return;                 // 已经分出胜负了，别再让人走
 
-  // 点到棋子：切换选择
+  // 点到棋子：切换选择。撤离点例外 —— 那格本来就要求两人同站，
+  // 所以点在上面时按"走过去会合"处理，而不是把人切过去。
+  const onObjectiveCell = objective && c.x === objective.x && c.y === objective.y;
   for (let i = 0; i < agents.length; i++) {
     const a = agents[i];
     if (a.alive && a.x === c.x && a.y === c.y) {
+      if (onObjectiveCell && i !== selected) break;
       selected = i;
       ghostPath = null;
       updateHUD(); render();
@@ -535,7 +552,7 @@ canvas.addEventListener('click', ev => {
 canvas.addEventListener('mousemove', ev => {
   const c = cellFromEvent(ev);
   const a = agents[selected];
-  if (!c || !a || !a.alive) { ghostPath = null; render(); return; }
+  if (over || !c || !a || !a.alive) { ghostPath = null; render(); return; }
   const res = findPath(a.x, a.y, c.x, c.y);
   ghostPath = (res && res.cost <= a.ap) ? res.path : null;
   render();
@@ -545,7 +562,7 @@ canvas.addEventListener('mousemove', ev => {
    回合结算
    ============================================================ */
 function endTurn() {
-  if (alertLevel >= ALERT_MAX) return;
+  if (over) return;
 
   // 敌人巡逻一步
   for (const e of enemies) {
@@ -585,6 +602,8 @@ function endTurn() {
   checkObjective();
 
   if (alertLevel >= ALERT_MAX) {
+    over = true;
+    result = 'lose';
     toast('警报拉满 · 行动失败');
     log('<b>✖ 警报拉满</b>，任务失败。按 R 重开。');
   }
@@ -593,10 +612,18 @@ function endTurn() {
 }
 
 function checkObjective() {
-  const done = agents.every(a => a.alive && a.x === objective.x && a.y === objective.y);
+  if (over) return;
+  const alive = agents.filter(a => a.alive);
+  if (!alive.length) return;
+  const done = alive.every(a => a.x === objective.x && a.y === objective.y);
   if (done) {
+    over = true;
+    result = 'win';
+    const lost = agents.length - alive.length;
     toast('任务完成 · 撤离成功');
-    log('<b>✔ 任务完成</b>：全员抵达目标点。');
+    log('<b>✔ 任务完成</b>：' +
+        (lost ? `幸存者 ${alive.map(a => a.name).join('、')} 抵达目标点（阵亡 ${lost} 人）` : '全员抵达目标点') +
+        '。按 R 重开。');
   }
 }
 

@@ -7,6 +7,7 @@
 - 每回合 3 AP：移动 / 开门 / 翻找 / 破译终端 / 安放炸药
 - 视线遮挡、寻路、警戒值四档（常态 / 戒备 / 增援 / 猎杀）
 - 任务目标由地图生成器随机布置，需要按 AP 预算规划路线
+- **撤离规则：幸存者撤离** —— 活着的特工全都在撤离点上就算撤出来
 
 ## 运行
 
@@ -16,7 +17,8 @@
 python -m games.shadow_ops.server
 ```
 
-然后打开 <http://localhost:8000/index.html> 单机游玩。
+然后打开 <http://localhost:8000/online.html> 游玩 —— 这是推荐的默认入口。
+一个人建房也能直接开局，两个人（同一浏览器双标签，或用 Supabase 跨网络）才是完整玩法。
 
 服务器写死了 8000 端口且带 `no-store` 头，方便边改边刷新；同一时间只能跑一份。
 
@@ -24,29 +26,39 @@ python -m games.shadow_ops.server
 
 | 页面 | 模式 | 说明 |
 |---|---|---|
-| `index.html` | 单机 | 纯前端，无任何网络依赖 |
-| `online.html` | 多人 | 房主持有权威状态，客户端只发意图 |
+| `online.html` | **默认入口** | 房主持有权威状态，客户端只发意图；单人可建房自娱 |
+| `index.html` | 单机实验版 | 21×13 的早期小图，纯前端无网络依赖，只用来看地形与视线效果 |
 
-`online.html` 的传输层是可选的，按以下顺序降级：
+`online.html` 的传输层按以下顺序选择：
 
-1. `js/config.js` 里填了 Supabase 项目地址与 anon key → 走 Supabase Realtime（可跨网络）
-2. 否则同源多开 → 走 `BroadcastChannel`
-3. 都不可用则退回单机
+1. `js/config.js` 里填了 Supabase 项目地址与 anon key → 此时才会去 CDN 拉 Supabase SDK，
+   走 Supabase Realtime（可跨网络）
+2. 没填（默认）→ 同源多开走 `BroadcastChannel`，即同一浏览器两个标签页
+3. 浏览器不支持 `BroadcastChannel` → 联机入口会直接提示"换 Chrome / Edge / Firefox"，
+   **不会**自动退回单机；想单人玩请开 `index.html`
 
-`js/config.js` 中的凭据默认留空，**请勿提交真实密钥**。公开演示建议只用前两种模式。
+因为 SDK 是按需加载的，`config.js` 空配置时即使屏蔽外网也能正常开同机局。
+
+`js/config.js` 中的凭据默认留空，**请勿提交真实密钥**。公开演示建议用第 2 种模式。
+
+### 席位与掉线
+
+- 客端关闭页面或掉线时会给房主发一条离开消息，房主侧栏该席位标成「掉线」
+- 结算时房主会自动托管空席（按「行动完毕」处理），日志里写明托管了谁，不会卡住不结算
+- 用**原来的代号**重新加入即可拿回自己的席位
 
 ## 文件
 
 ```
 shadow_ops/
-├── index.html      单机入口
-├── online.html     联机入口
+├── online.html     联机入口（默认）
+├── index.html      单机实验版入口
 ├── server.py       静态服务器（标准库，8000 端口）
 └── js/
-    ├── config.js   联机配置（默认空）
+    ├── config.js   联机配置（默认空，填了才拉 SDK）
     ├── core.js     规则层：地图 / 视线 / 寻路 / 战斗数值
     ├── intro.js    开场与简报
-    ├── net.js      传输层（BroadcastChannel / 本机服务 / Supabase）
+    ├── net.js      传输层（BroadcastChannel / Supabase，按需加载）
     └── online.js   联机端主逻辑（房主权威 + 客户端意图）
 ```
 

@@ -848,7 +848,7 @@
         id: name, cls: cls,
         x: sp[0], y: sp[1],
         ap: AP_MAX, hp: SOP.CLASSES[cls].hp, maxHp: SOP.CLASSES[cls].hp,
-        alive: true, ready: false,
+        alive: true, ready: false, absent: false,
         wslot: lo.wslot,
         primary: lo.primary,
         secondary: lo.secondary,
@@ -915,6 +915,21 @@
       }
       ping();
       helloTimer = setInterval(ping, 700);
+      /* 关页面 / 刷新 / 切走的时候告诉房主一声，好把席位标成空出来。
+         BroadcastChannel 和 Supabase 都是即发即走，这里不需要等回调。 */
+      if (!window.__soByeHook) {
+        window.__soByeHook = true;
+        var sayBye = function () {
+          if (isHost || !state || !me.name) return;
+          Net.send({ t: 'bye', name: me.name });
+        };
+        window.addEventListener('beforeunload', sayBye);
+        window.addEventListener('pagehide', sayBye);
+        /* 心跳：进程被直接杀掉时 beforeunload 不会触发，只能靠这个让房主知道人没了 */
+        setInterval(function () {
+          if (!isHost && state && me.name) Net.send({ t: 'pong', name: me.name });
+        }, 3000);
+      }
     }).catch(function (e) { showErr(e.message || String(e)); });
   }
 
@@ -930,6 +945,26 @@
     setTimeout(fitBoard, 80);
   }
 
+  /* 看门狗：超过 12 秒没有心跳的客端按掉线处理，别让房主等一个已经没了的人 */
+  setInterval(function () {
+    if (!isHost || !state || state.over) return;
+    var now = Date.now(), dead = [];
+    for (var wi = 0; wi < state.agents.length; wi++) {
+      var wa = state.agents[wi];
+      if (!wa.alive || wa.absent) continue;
+      var seen = lastSeen[wa.id];
+      if (seen && now - seen > 12000) {
+        wa.absent = true;
+        wa.ready = false;
+        dead.push(wa.id);
+      }
+    }
+    if (dead.length) {
+      pushNote('📴 ' + dead.join('、') + ' 没了动静 · 席位按空出处理');
+      afterChange();
+    }
+  }, 5000);
+
   /* ============================================================
      消息处理
      ============================================================ */
@@ -944,6 +979,11 @@
       }
       if (!exist) exist = addAgent(state, m.name);
       if (!exist) { Net.send({ t: 'full', to: m.name }); return; }
+      lastSeen[m.name] = Date.now();
+      if (exist.absent) {
+        exist.absent = false;               // 用原代号回来了：席位交还给本人
+        pushNote('🔌 ' + m.name + ' 重新接入了');
+      }
       Net.send({ t: 'welcome', to: m.name, state: state });
       pushNote(m.name + ' 接入频道');
       broadcast();
@@ -958,6 +998,26 @@
       applyState(m.state);
       if (el('room').style.display !== 'flex') enterRoom();
       toast('已接入 · 共 ' + m.state.agents.length + ' 名特工');
+      return;
+    }
+
+    if (m.t === 'pong') {
+      if (isHost) lastSeen[m.name] = Date.now();
+      return;
+    }
+
+    if (m.t === 'bye' && isHost) {
+      if (!state) return;
+      for (var bi = 0; bi < state.agents.length; bi++) {
+        var bag = state.agents[bi];
+        if (bag.id !== m.name) continue;
+        bag.absent = true;
+        bag.ready = false;
+        bag.peek = null;
+        pushNote('🚪 ' + m.name + ' 离开了 · 席位空出（结算时自动托管）');
+        break;
+      }
+      afterChange();
       return;
     }
 
@@ -1015,6 +1075,7 @@
       }
     }
     if (st.turn <= 1) uiTier = -1;     // 新局，别拿上一局的档位比
+    if (isHost && el('btnForce')) el('btnForce').style.display = 'none';
     if (!st.doors) st.doors = {};
     if (!st.doorOp) st.doorOp = {};
     if (!st.smokes) st.smokes = [];     // 老存档 / 客机首次同步
@@ -1104,6 +1165,9 @@
     } else {
       pushNote(cls + ' 移动 → ' + coord(a));
     }
+    /* 走进撤离点这一步本身就要结算：否则要等下一次动作才判胜，
+       玩家会以为"站上去了却没反应"。 */
+    checkEnd();
     afterChange();
   }
 
@@ -1800,10 +1864,14 @@
     /* 警报拉满不再直接判负：枪战一热就强制结束太劝退。
        满格只是把全场钉在"猎杀"档（视野 +2、会主动围过来），
        走不走得掉交给玩家自己判断。 */
-    var onObj = alive.length === state.agents.length;
+    /* 撤离规则：幸存者撤离 —— 活着的人全都在撤离点上就算撤出来了，
+       阵亡的人不再参与判定（否则倒下一个就永远赢不了，只剩全灭判负）。
+       死者的任务如果还没做完，同步算作由幸存者接手：见 missionLeft 的口径。 */
+    var onObj = alive.length > 0;
     for (var i = 0; i < alive.length; i++) {
-      if (alive[i].x !== state.objective.x || alive[i].y !== state.objective.y) onObj = false;
+      if (alive[i].x !== state.objective.x || alive[i].y !== state.objective.y) { onObj = false; break; }
     }
+    var lostCount = state.agents.length - alive.length;
     if (onObj) {
       // 撤离点不再是"站上去就赢"：任务没完，直升机不落地
       var lack = missionLeft();
@@ -1817,7 +1885,7 @@
       }
       state.over = 'win';
       pushNote('✔ ' + (state.mission && state.mission.title ? state.mission.title + ' · ' : '') +
-               '全员撤离 · 任务完成');
+               (lostCount ? '幸存者撤离（阵亡 ' + lostCount + ' 人）· 任务完成' : '全员撤离 · 任务完成'));
       setEvent('任务完成！');
     }
   }
@@ -2025,12 +2093,30 @@
   function endTurn() {
     if (!isHost || !state || state.over) return;
 
+    /* 房主点「结算」本身就等于自己行动完毕：单人房不用先点一遍「行动完毕」 */
+    for (var s1 = 0; s1 < state.agents.length; s1++) {
+      if (state.agents[s1].alive && state.agents[s1].id === me.name) state.agents[s1].ready = true;
+    }
+
+    /* 席位空着（客端关掉页面 / 断线）时不能把房主卡死：
+       结算前把这些席位托管掉，按「行动完毕」算，日志里写清楚谁被托管了。 */
+    var absent = [];
+    for (var ai = 0; ai < state.agents.length; ai++) {
+      var bag2 = state.agents[ai];
+      if (bag2.alive && bag2.absent && !bag2.ready) { bag2.ready = true; absent.push(bag2.id); }
+    }
+    if (absent.length) pushNote('🛠 已托管空席：' + absent.join('、') + '（按行动完毕结算）');
+
     if (!allReady()) {
       var waiting = state.agents.filter(function (x) { return x.alive && !x.ready; })
         .map(function (x) { return SOP.CLASSES[x.cls].name; });
       toast('还没结束行动：' + waiting.join('、'));
+      /* 掉线消息不一定送得到（比如进程被直接杀掉），所以留个手动出口：
+         房主可以把卡住的席位托管掉直接结算，不至于全场等人。 */
+      el('btnForce').style.display = 'block';
       return;
     }
+    el('btnForce').style.display = 'none';
 
     for (var i = 0; i < state.enemies.length; i++) {
       var e = state.enemies[i];
@@ -4984,13 +5070,20 @@
      侧栏
      ============================================================ */
   var introRef = null;
-  var introArmedGuest = false;   // 客端只在房主开新局时看开场，自己刚进房间不播
+  var introArmedGuest = false;
+  var lastSeen = {};          // 房主侧：客端最后一次有动静的时间（看门狗用）   // 客端只在房主开新局时看开场，自己刚进房间不播
   /* 新的一局（state 换了对象）就播一次开局仪式；?nointro 跳过 */
   function maybeIntro() {
     if (!state || !state.mission) return;
     if (introRef === state) return;
     introRef = state;
-    if (!isHost && !introArmedGuest) return;
+    /* 客端只在房主"重开"这一次看开场。state 每次广播都是新对象，
+       introRef 的比对在客端永远不相等，所以这个标志必须用完就清，
+       否则重开之后再点一次「行动完毕」就会把开场又放一遍。 */
+    if (!isHost) {
+      if (!introArmedGuest) return;
+      introArmedGuest = false;
+    }
     if (location.search.indexOf('nointro') >= 0) return;
     if (!window.MissionIntro) return;
     window.MissionIntro.play(state.mission);
@@ -5047,7 +5140,8 @@
       html += '<div class="pl' + (a.id === me.name ? ' me' : '') + '">' +
                 '<span class="dot" style="background:' + (dead ? '#2a3542' : c.color) + '"></span>' +
                 '<span class="nm">' + esc(a.id) + '</span>' +
-                '<span class="ap">' + (dead ? '阵亡' : c.name + ' · ' + a.hp + '/' + a.maxHp + ' · AP' + a.ap + (a.ready ? ' · ✔' : '')) + '</span>' +
+                '<span class="ap">' + (dead ? '阵亡' : c.name + ' · ' + a.hp + '/' + a.maxHp + ' · AP' + a.ap +
+                  (a.ready ? ' · ✔' : '') + (a.absent ? ' · 掉线' : '')) + '</span>' +
               '</div>';
     }
     if (!html) html = '<div style="color:#5b7085;font-size:13px;">等待特工接入…</div>';
@@ -5363,6 +5457,24 @@
   el('btnCreate').addEventListener('click', hostCreate);
   el('btnJoin').addEventListener('click', clientJoin);
   el('btnEnd').addEventListener('click', endTurn);
+
+  el('btnForce').addEventListener('click', function () {
+    if (!isHost || !state || state.over) return;
+    var names = [];
+    for (var fi = 0; fi < state.agents.length; fi++) {
+      var fa = state.agents[fi];
+      if (fa.alive && !fa.ready) {
+        fa.ready = true;
+        if (fa.id !== me.name) fa.absent = true;   // 房主自己只是没点准备，不算掉线
+        names.push(fa.id);
+      }
+    }
+    if (!names.length) { el('btnForce').style.display = 'none'; return; }
+    pushNote('🛠 房主托管了：' + names.join('、') + '（这一回合按行动完毕算）');
+    el('btnForce').style.display = 'none';
+    afterChange();
+    endTurn();
+  });
   if (el('btnRestart')) el('btnRestart').addEventListener('click', restartRound);
 
   /* 本地测试后门：?dbg 时可从控制台摆弄局面 */
