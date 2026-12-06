@@ -282,6 +282,7 @@
         </div>
         <div class="box" id="hostBox" style="display:none;">
           <button class="primary" id="btnEnd" style="width:100%;">结算回合</button>
+      <button id="btnForce" style="width:100%;margin-top:8px;display:none;border-color:#c08a2a;color:#ffcf6b;">托管卡住的席位并结算</button>
           <button id="btnRestart" style="width:100%;margin-top:8px;display:none;border-color:#6b5a2c;color:#ffb347;">再来一局 · 重新抽取任务</button>
           <div style="font-size:12px;color:#5b7085;margin-top:8px;line-height:1.7;">
             你是房主，只有你能推进回合
@@ -329,11 +330,11 @@
   <div id="toast"></div>
 </div>
 
-<script src="js/config.js?v=20261204s"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="js/core.js?v=20261204s"></script>
-<script src="js/net.js?v=20261204s"></script>
-<script src="js/intro.js?v=20261204s"></script>
-<script src="js/online.js?v=20261204s"></script>
+<script src="js/config.js?v=20261206c"></script>
+<!-- Supabase SDK 改由 js/net.js 按需加载：js/config.js 没填配置时不会去碰 CDN -->
+<script src="js/core.js?v=20261206c"></script>
+<script src="js/net.js?v=20261206c"></script>
+<script src="js/intro.js?v=20261206c"></script>
+<script src="js/online.js?v=20261206c"></script>
 </body>
 </html>
