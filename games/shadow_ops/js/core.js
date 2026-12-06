@@ -54,16 +54,73 @@ var SOP = (function () {
   /* ---------------- 武器 ---------------- */
   var WEAPONS = {
     knife:    { name: '匕首',       slot: 'melee', range: 1,  dmg: 2, mag: 0,  reserve: 0,  reload: 0, silent: true },
-    m1911:    { name: 'M1911',      slot: 'gun',   range: 4,  dmg: 2, mag: 12, reserve: 24, reload: 1 },
-    silenced: { name: '消音手枪',   slot: 'gun',   range: 4,  dmg: 2, mag: 7,  reserve: 14, reload: 1, silent: true },
-    revolver: { name: '大口径左轮', slot: 'gun',   range: 5,  dmg: 3, mag: 6,  reserve: 12, reload: 2 },
+    m1911:    { name: 'M1911',      slot: 'gun',   range: 4,  dmg: 2, mag: 12, reserve: 24, reload: 1, ammo: '45' },
+    silenced: { name: '消音手枪',   slot: 'gun',   range: 4,  dmg: 2, mag: 7,  reserve: 14, reload: 1, silent: true, ammo: '45' },
+    revolver: { name: '大口径左轮', slot: 'gun',   range: 5,  dmg: 3, mag: 6,  reserve: 12, reload: 2, ammo: '357' },
     mp5:      { name: 'MP5 冲锋枪', slot: 'gun',   range: 5,  dmg: 1, mag: 30, reserve: 60, reload: 1,
-               burst: [1, 2, 3], burstOdds: [25, 45, 30] },
-    m4:       { name: 'M4 卡宾枪',  slot: 'gun',   range: 8,  dmg: 2, mag: 30, reserve: 90, reload: 1 },
-    ak47:     { name: 'AK-47',      slot: 'gun',   range: 7,  dmg: 3, mag: 30, reserve: 60, reload: 1, pierce: 1 },
-    m1014:    { name: 'M1014 霰弹', slot: 'gun',   range: 2,  dmg: 4, mag: 5,  reserve: 15, reload: 1 },
-    awm:      { name: 'AWM 狙击枪', slot: 'gun',   range: 12, dmg: 5, mag: 5,  reserve: 10, reload: 1 }
+               burst: [1, 2, 3], burstOdds: [25, 45, 30], ammo: '9mm' },
+    m4:       { name: 'M4 卡宾枪',  slot: 'gun',   range: 8,  dmg: 2, mag: 30, reserve: 90, reload: 1, ammo: '556' },
+    ak47:     { name: 'AK-47',      slot: 'gun',   range: 7,  dmg: 3, mag: 30, reserve: 60, reload: 1, pierce: 1, ammo: '762' },
+    m1014:    { name: 'M1014 霰弹', slot: 'gun',   range: 2,  dmg: 4, mag: 5,  reserve: 15, reload: 1, ammo: '12g' },
+    awm:      { name: 'AWM 狙击枪', slot: 'gun',   range: 12, dmg: 5, mag: 5,  reserve: 10, reload: 1, ammo: '338' }
   };
+
+  /* ---------------- 弹药口径 ----------------
+     掉落的子弹按口径归类：同口径的枪都吃同一批弹。
+     一时用不上的（比如打步枪兵捡到 5.56），先记在"弹袋"里，
+     等缴获了同口径的枪、换弹时自动顶上——不是白捡。
+     ---------------------------------------- */
+  var AMMO = {
+    '9mm': { name: '9mm 弹',    color: '#7fb2ff' },
+    '45':  { name: '.45 弹',    color: '#a6d18a' },
+    '357': { name: '.357 弹',   color: '#c9a0ff' },
+    '556': { name: '5.56 弹',   color: '#ffd666' },
+    '762': { name: '7.62 弹',   color: '#ff9a5d' },
+    '12g': { name: '12 号霰弹', color: '#ff6b6b' },
+    '338': { name: '.338 弹',   color: '#4ee1a0' }
+  };
+  var AMMO_ORDER = ['9mm', '45', '357', '556', '762', '12g', '338'];
+
+  /* ---------------- 搜刮表 ----------------
+     哪些家具能翻、翻一次给几份东西、各有多大机会出货。
+     rolls = 这件家具一共能翻几次（翻完就空）。
+     nothing 是"翻了半天什么都没有"的权重——搜刮得有扑空的可能，不然就没意思了。
+     ---------------------------------------- */
+  var LOOT_PROPS = {
+    crate: { label: '撬木箱',
+             rolls: 2, pool: [
+               { k: 'ammo',    w: 52 },
+               { k: 'item',    w: 24 },
+               { k: 'keycard', w: 3  },
+               { k: 'nothing', w: 21 } ] },
+    desk:  { label: '翻抽屉',
+             rolls: 1, pool: [
+               { k: 'ammo',    w: 34 },
+               { k: 'item',    w: 46 },
+               { k: 'keycard', w: 4  },
+               { k: 'nothing', w: 16 } ] },
+    table: { label: '翻桌面',
+             rolls: 1, pool: [
+               { k: 'item',    w: 52 },
+               { k: 'ammo',    w: 26 },
+               { k: 'nothing', w: 22 } ] },
+    cabinet: { label: '翻文件柜',
+             rolls: 2, pool: [
+               { k: 'item',    w: 38 },
+               { k: 'ammo',    w: 38 },
+               { k: 'keycard', w: 8  },
+               { k: 'nothing', w: 16 } ] }
+  };
+
+  /* 敌人倒下时身上能摸出多少发同口径的子弹；gun = 掉枪概率（精英才有） */
+  var ENEMY_DROPS = {
+    grunt:  { ammoMin: 3, ammoMax: 5,  gun: 0 },
+    rifle:  { ammoMin: 6, ammoMax: 10, gun: 0 },
+    heavy:  { ammoMin: 6, ammoMax: 12, gun: 0.35 },
+    sniper: { ammoMin: 4, ammoMax: 8,  gun: 0.50 }
+  };
+  /* 精英身上可能挂着的枪：捡起来弹匣是满的，备弹 0（要吃自己捡的弹） */
+  var LOOT_GUNS = ['ak47', 'm4', 'm1014', 'mp5', 'awm'];
 
   /* ---------------- 战术道具 ----------------
      kind: throw = 要选落点；self = 直接生效
@@ -89,10 +146,10 @@ var SOP = (function () {
 
   /* ---------------- 敌人 ---------------- */
   var ENEMIES = {
-    grunt: { name: '杂兵',   hp: 2, range: 3, dmg: 1, view: 3, armor: 0, color: '#ff6b6b' },
-    rifle: { name: '步枪兵', hp: 3, range: 5, dmg: 2, view: 4, armor: 0, color: '#ff9a5d' },
-    heavy: { name: '重装兵', hp: 5, range: 2, dmg: 3, view: 2, armor: 2, color: '#ff3b3b' },
-    sniper:{ name: '狙击手', hp: 3, range: 10, dmg: 3, view: 6, armor: 0, color: '#b06bff',
+    grunt: { name: '杂兵',   hp: 2, range: 3, dmg: 1, view: 3, armor: 0, color: '#ff6b6b', cal: '9mm' },
+    rifle: { name: '步枪兵', hp: 3, range: 5, dmg: 2, view: 4, armor: 0, color: '#ff9a5d', cal: '556' },
+    heavy: { name: '重装兵', hp: 5, range: 2, dmg: 3, view: 2, armor: 2, color: '#ff3b3b', cal: '12g' },
+    sniper:{ name: '狙击手', hp: 3, range: 10, dmg: 3, view: 6, armor: 0, color: '#b06bff', cal: '338',
              aim: true, desc: '远距离架枪，先瞄一回合再开火；瞄的是格子，走开就躲掉' }
   };
 
@@ -1215,6 +1272,8 @@ var SOP = (function () {
     T: T, FLOOR_INFO: FLOOR_INFO, PROPS: PROPS,
     CLASSES: CLASSES, CLASS_ORDER: CLASS_ORDER,
     WEAPONS: WEAPONS, ENEMIES: ENEMIES,
+    AMMO: AMMO, AMMO_ORDER: AMMO_ORDER,
+    LOOT_PROPS: LOOT_PROPS, ENEMY_DROPS: ENEMY_DROPS, LOOT_GUNS: LOOT_GUNS,
     ITEMS: ITEMS, ITEM_ORDER: ITEM_ORDER, ITEM_SLOTS: ITEM_SLOTS,
     primaryList: primaryList, secondaryList: secondaryList,
     idx: idx, inb: inb, dist: dist, lineCells: lineCells,

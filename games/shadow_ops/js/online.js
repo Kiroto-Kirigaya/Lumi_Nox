@@ -25,6 +25,12 @@
   var DOC_NEED = { desk: 1, table: 1, cabinet: 2 };   // 值 = 要搜几次才翻到底
   var HACK_TYPES = { rack: 1, server: 1 };             // 机柜 / 服务器能当终端
   var N4 = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  var LOOT_AP = 1;       // 翻一件家具 1 AP（跟搜抽屉一个规矩：一回合只翻一下）
+  /* 木箱/抽屉里摸出来的子弹口径：常见口径给得多，狙击弹是稀罕物 */
+  var LOOT_AMMO_POOL = [
+    { cal: '9mm', w: 26 }, { cal: '45', w: 22 }, { cal: '556', w: 18 },
+    { cal: '762', w: 12 }, { cal: '12g', w: 8 }, { cal: '357', w: 8 }, { cal: '338', w: 6 }
+  ];
   /* 警戒分档：数字往上爬的时候，敌人也得跟着变脸 */
   var ALERT_TIERS = [
     { at: 0, name: '常态', color: '#5b7085', view: 0, desc: '没人注意到你' },
@@ -497,6 +503,9 @@
       snapAlertTurn: -1,             // 探身开火同理
       calm: 0,                       // 连着几回合没人惊动你 —— 攒够两回合，警戒自己往回退
       loadoutLocked: false,          // 战前准备的装备，开局后一动就锁
+      loot: [],                      // 可搜刮的家具：{i, type, cells, bag:[...]}，内容建局时就定死
+      lootOp: {},                    // 这件家具最近被翻的回合（一回合只翻一下）
+      drops: [],                     // 地上的缴获品：{x, y, ammo:{口径:发数}, gun}
       event: null,
       over: null
     };
@@ -559,9 +568,269 @@
       });
     }
 
+    st.loot = buildLoot(mapObj);       // 家具里的东西建局时就塞好，翻之前谁也看不见
     st.mission = buildMission(st);
 
     return st;
+  }
+
+  /* ============================================================
+     搜刮：比任务物件低一级的"顺手捞一把"
+     木箱 / 办公桌 / 会议桌 / 文件柜里都能翻出东西来。
+     建局时就把每件家具里塞了啥定死（藏在 state.loot 里，翻之前谁也看不见），
+     翻一次 1 AP，一件家具只能翻 rolls 次，翻完就空。
+     ============================================================ */
+
+  function pickWeighted(pool) {
+    var sum = 0, i;
+    for (i = 0; i < pool.length; i++) sum += pool[i].w;
+    var r = Math.random() * sum, acc = 0;
+    for (i = 0; i < pool.length; i++) {
+      acc += pool[i].w;
+      if (r < acc) return pool[i];
+    }
+    return pool[pool.length - 1];
+  }
+
+  /* 一件家具里塞几份、每份是什么 */
+  function rollLootBag(type) {
+    var def = SOP.LOOT_PROPS[type];
+    var bag = [];
+    if (!def) return bag;
+    for (var i = 0; i < def.rolls; i++) {
+      var pick = pickWeighted(def.pool);
+      if (pick.k === 'ammo') {
+        var cal = pickWeighted(LOOT_AMMO_POOL).cal;
+        bag.push({ k: 'ammo', cal: cal, n: 4 + Math.floor(Math.random() * 9) });
+      } else if (pick.k === 'item') {
+        var keys = SOP.ITEM_ORDER;
+        bag.push({ k: 'item', key: keys[Math.floor(Math.random() * keys.length)], n: 1 });
+      } else if (pick.k === 'keycard') {
+        bag.push({ k: 'item', key: 'keycard', n: 1 });
+      } else {
+        bag.push({ k: 'nothing' });
+      }
+    }
+    return bag;
+  }
+
+  function touchesCells(a, cells) {
+    if (!a || !cells) return false;
+    for (var c = 0; c < cells.length; c++) {
+      if (Math.abs(a.x - cells[c][0]) + Math.abs(a.y - cells[c][1]) === 1) return true;
+    }
+    return false;
+  }
+
+  /* 建图时把可搜的家具登记一遍：站不到旁边的不算（免得看得见摸不着） */
+  function buildLoot(m) {
+    var out = [];
+    if (!m || !m.props) return out;
+    for (var p = 0; p < m.props.length; p++) {
+      var pr = m.props[p];
+      if (!SOP.LOOT_PROPS[pr.type]) continue;
+      var cells = propCells(pr), stand = false;
+      for (var c = 0; c < cells.length && !stand; c++) {
+        for (var d = 0; d < 4; d++) {
+          var sx = cells[c][0] + N4[d][0], sy = cells[c][1] + N4[d][1];
+          if (!SOP.inb(sx, sy)) continue;
+          if (m.cost[SOP.idx(sx, sy)] !== 1) continue;
+          stand = true;
+          break;
+        }
+      }
+      if (!stand) continue;
+      out.push({ i: p, type: pr.type, cells: cells, bag: rollLootBag(pr.type) });
+    }
+    return out;
+  }
+
+  function findLootByProp(pi) {
+    var all = (state && state.loot) || [];
+    for (var i = 0; i < all.length; i++) if (all[i].i === pi) return all[i];
+    return null;
+  }
+
+  /* 脚边还有东西没翻的家具（没翻空的优先） */
+  function lootNear(a) {
+    var all = (state && state.loot) || [], best = null;
+    for (var i = 0; i < all.length; i++) {
+      var L = all[i];
+      if (!L.bag.length) continue;
+      if (!touchesCells(a, L.cells)) continue;
+      if (!best) best = L;
+    }
+    return best;
+  }
+
+  /* 子弹进枪：先补同口径的枪的备弹，满了剩下的记进弹袋 */
+  function grantAmmo(a, cal, n) {
+    if (!cal || n <= 0) return 0;
+    if (!a.spare) a.spare = {};
+    var left = n, slots = ['primary', 'secondary', 'loot'];
+    for (var i = 0; i < slots.length && left > 0; i++) {
+      var s = a[slots[i]];
+      if (!s || !SOP.WEAPONS[s.key]) continue;
+      var w = SOP.WEAPONS[s.key];
+      if (w.ammo !== cal) continue;
+      var room = Math.max(0, w.reserve - s.reserve);
+      var give = Math.min(room, left);
+      s.reserve += give;
+      left -= give;
+    }
+    if (left > 0) a.spare[cal] = (a.spare[cal] || 0) + left;
+    return n;
+  }
+
+  /* 道具进包：同种能叠就叠，不能叠就找空槽（或已经用空的槽） */
+  function grantItem(a, key, n) {
+    if (!SOP.ITEMS[key]) return false;
+    var carry = SOP.ITEMS[key].carry || 1;
+    a.items = a.items || [];
+    var i;
+    for (i = 0; i < a.items.length; i++) {
+      if (a.items[i] && a.items[i].key === key && a.items[i].left < carry) {
+        a.items[i].left = Math.min(carry, a.items[i].left + n);
+        return true;
+      }
+    }
+    for (i = 0; i < SOP.ITEM_SLOTS; i++) {
+      if (!a.items[i] || !a.items[i].left) {
+        a.items[i] = { key: key, left: Math.min(carry, n) };
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /* 缴获枪：弹匣满、备弹 0，换上不花行动点 */
+  function takeGun(a, key) {
+    var w = SOP.WEAPONS[key];
+    if (!w) return null;
+    var oldName = (a.loot && SOP.WEAPONS[a.loot.key]) ? SOP.WEAPONS[a.loot.key].name : null;
+    a.loot = { key: key, mag: w.mag, reserve: 0 };
+    a.wslot = 'loot';
+    a.ready = false;
+    return { name: w.name, old: oldName };
+  }
+
+  /* 敌人倒下：身上留一包东西，走过去自动摸（同一格并成一摞） */
+  function spawnDrop(e) {
+    if (!state || !e) return;
+    var d = SOP.ENEMY_DROPS[e.type] || { ammoMin: 3, ammoMax: 5, gun: 0 };
+    var cal = (SOP.ENEMIES[e.type] && SOP.ENEMIES[e.type].cal) || '9mm';
+    var n = d.ammoMin + Math.floor(Math.random() * (d.ammoMax - d.ammoMin + 1));
+    var gun = null;
+    if (d.gun && Math.random() < d.gun) {
+      gun = SOP.LOOT_GUNS[Math.floor(Math.random() * SOP.LOOT_GUNS.length)];
+    }
+    state.drops = state.drops || [];
+    var at = null;
+    for (var i = 0; i < state.drops.length; i++) {
+      if (state.drops[i].x === e.x && state.drops[i].y === e.y) at = state.drops[i];
+    }
+    if (!at) {
+      at = { x: e.x, y: e.y, ammo: {}, gun: null };
+      state.drops.push(at);
+    }
+    at.ammo[cal] = (at.ammo[cal] || 0) + n;
+    if (gun && !at.gun) at.gun = gun;
+  }
+
+  /* 走到格子上顺手把东西摸了：不另花 AP，但得走过去 */
+  function pickupAt(a) {
+    if (!state || !state.drops || !a) return;
+    var cn = SOP.CLASSES[a.cls].name;
+    for (var i = state.drops.length - 1; i >= 0; i--) {
+      var d = state.drops[i];
+      if (d.x !== a.x || d.y !== a.y) continue;
+      var got = [], cal;
+      for (cal in d.ammo) {
+        if (!d.ammo.hasOwnProperty(cal) || d.ammo[cal] <= 0) continue;
+        grantAmmo(a, cal, d.ammo[cal]);
+        got.push((SOP.AMMO[cal] ? SOP.AMMO[cal].name : cal) + ' ×' + d.ammo[cal]);
+      }
+      if (d.gun) {
+        var r = takeGun(a, d.gun);
+        if (r) {
+          got.push('缴获 ' + r.name + '（弹匣满 · 备弹 0 · G 切枪 0 AP）' +
+                   (r.old ? '，原来的 ' + r.old + ' 丢下了' : ''));
+        }
+      }
+      state.drops.splice(i, 1);
+      if (got.length) {
+        pushNote('🎒 ' + cn + ' 搜尸：' + got.join(' · '));
+        setEvent('缴获补给');
+        toast('捡到：' + got.join('、'));
+      }
+    }
+  }
+
+  /* 从玩家这头发起翻家具（F 键兜底 / 直接点家具都走这儿） */
+  function doLootProp(pi) {
+    if (!state || state.over) return;
+    var mine = myAgent();
+    if (!mine || !mine.alive) return;
+    var L = findLootByProp(pi);
+    if (!L) return;
+    var nm = (SOP.PROPS[L.type] && SOP.PROPS[L.type].name) || '柜子';
+    if (!L.bag.length) { toast(nm + '里已经翻空了'); return; }
+    if (!touchesCells(mine, L.cells)) { toast('站到' + nm + '旁边再动手'); return; }
+    if (state.lootOp && state.lootOp[L.i] === state.turn) { toast('这件' + nm + '这回合翻过了'); return; }
+    if (mine.ap < LOOT_AP) { toast('AP 不足（翻一次要 ' + LOOT_AP + '）'); return; }
+    if (isHost) hostLoot(mine, { i: L.i });
+    else Net.send({ t: 'action', act: 'loot', by: me.name, i: L.i });
+  }
+
+  /* 房主侧：翻一次家具 */
+  function hostLoot(a, m) {
+    var L = findLootByProp(m.i);
+    if (!L || !L.bag.length) { reject(a); return; }
+    if (!touchesCells(a, L.cells)) { reject(a); return; }
+    if (a.ap < LOOT_AP) { reject(a); return; }
+    state.lootOp = state.lootOp || {};
+    if (state.lootOp[L.i] === state.turn) { reject(a); return; }
+
+    var item = L.bag[0];
+    var nm = (SOP.PROPS[L.type] && SOP.PROPS[L.type].name) || '柜子';
+    var cn = SOP.CLASSES[a.cls].name;
+
+    // 背包满了两样道具的时候，别把东西白吞了：原地留着，让人先清一格
+    if (item.k === 'item') {
+      var test = grantItem(a, item.key, item.n);
+      if (!test) {
+        toast('两个道具槽都满了 · 先按 B 清一格再来翻');
+        reject(a);
+        return;
+      }
+    }
+
+    state.lootOp[L.i] = state.turn;
+    a.ap -= LOOT_AP;
+    a.ready = false;
+    L.bag.shift();
+
+    var txt;
+    if (item.k === 'ammo') {
+      grantAmmo(a, item.cal, item.n);
+      txt = (SOP.AMMO[item.cal] ? SOP.AMMO[item.cal].name : item.cal) + ' ×' + item.n;
+    } else if (item.k === 'item') {
+      txt = SOP.ITEMS[item.key].name + ' ×' + item.n;
+    } else {
+      txt = null;
+    }
+
+    if (txt) {
+      pushNote('📦 ' + cn + ' ' + (SOP.LOOT_PROPS[L.type] ? SOP.LOOT_PROPS[L.type].label : '翻找') +
+               ' · ' + nm + '：' + txt);
+      setEvent('搜到 ' + txt);
+      toast('搜到 ' + txt);
+    } else {
+      pushNote('📦 ' + cn + ' 翻了' + nm + '一圈，空的');
+      setEvent('翻了半天 · 什么都没有');
+      toast('翻了半天，什么都没有');
+    }
+    afterChange();
   }
 
   function addAgent(st, name) {
@@ -796,6 +1065,7 @@
     if (m.act === 'search') return hostSearch(a, m);
     if (m.act === 'hack') return hostHack(a, m);
     if (m.act === 'plant') return hostPlant(a, m);
+    if (m.act === 'loot') return hostLoot(a, m);
     if (m.act === 'equip') return hostEquip(a, m);
     if (m.act === 'item')  return hostItem(a, m);
   }
@@ -826,6 +1096,7 @@
     a.peek = null;
     a.ready = false;                       // 一动就缩回来了
     var cls = SOP.CLASSES[a.cls].name;
+    pickupAt(a);                       // 踩到尸体上的补给，顺手摸了
     var over = crossedProps(res);
     if (over.length) {
       pushNote(cls + ' 翻越' + over.join('、') + ' → ' + coord(a) + '（-' + res.cost + ' AP）');
@@ -838,9 +1109,12 @@
 
   function hostSwap(a, m) {
     var to = m.slot;
-    if (['primary', 'secondary', 'knife'].indexOf(to) < 0) { reject(a); return; }
+    if (['primary', 'secondary', 'knife', 'loot'].indexOf(to) < 0) { reject(a); return; }
     if (to === a.wslot) { reject(a); return; }
+    if (to === 'loot' && !a.loot) { reject(a); return; }
     var cost = (a.wslot === 'primary' && to === 'secondary') ? 0 : 1;
+    // 缴获的枪是"临时家伙"：切进切出都不吃行动点，代价是备弹只能靠自己捡
+    if (a.wslot === 'loot' || to === 'loot') cost = 0;
     if (cost > a.ap) { reject(a); return; }
     a.wslot = to;
     a.ap -= cost;
@@ -900,9 +1174,18 @@
   function hostReload(a) {
     if (a.wslot === 'knife') { reject(a); return; }
     var slot = a[a.wslot];
+    if (!slot) { reject(a); return; }
     var w = SOP.WEAPONS[slot.key];
     if (!w || w.mag === 0) { reject(a); return; }
-    if (slot.mag >= w.mag || slot.reserve <= 0) { reject(a); return; }
+    if (slot.mag >= w.mag) { reject(a); return; }
+    // 备弹打空了，就从弹袋里同口径的那点存货顶上
+    if (slot.reserve <= 0 && a.spare && a.spare[w.ammo] > 0) {
+      var give = Math.min(w.reserve, a.spare[w.ammo]);
+      slot.reserve += give;
+      a.spare[w.ammo] -= give;
+      if (a.spare[w.ammo] <= 0) delete a.spare[w.ammo];
+    }
+    if (slot.reserve <= 0) { reject(a); return; }
     if (a.ap < w.reload) { reject(a); return; }
 
     var need = w.mag - slot.mag;
@@ -1307,9 +1590,21 @@
     if (!mine || !mine.alive) return;
 
     var t = wantId ? findTargetById(wantId) : touchTarget(mine);
-    if (!t) { toast('身边没有能搜的东西 · 走到桌子 / 文件柜 / 机柜旁边'); return; }
+    if (!t) {
+      // 脚边没有任务物件，就看看能不能顺手翻翻桌子木箱
+      var L = lootNear(mine);
+      if (!L) { toast('身边没有能搜的东西 · 走到桌子 / 木箱 / 文件柜旁边'); return; }
+      doLootProp(L.i);
+      return;
+    }
     var nm = (SOP.PROPS[t.type] && SOP.PROPS[t.type].name) || '柜子';
-    if (t.done) { toast('这里已经搜干净了'); return; }
+    if (t.done) {
+      // 文件搜完了抽屉还能翻：别把会搜刮的桌子浪费掉
+      var Ld = lootNear(mine);
+      if (Ld) { doLootProp(Ld.i); return; }
+      toast('这里已经搜干净了');
+      return;
+    }
     if (!touchesTarget(mine, t)) { toast('站到' + nm + '旁边再动手'); return; }
 
     var used = state.objOp && state.objOp[t.id] === state.turn;
@@ -1409,6 +1704,7 @@
         pushNote(target.name + ' 被击倒');
         setEvent('击倒 ' + target.name + '！');
         markKilled(target.id);          // 先记账：任务目标得知道自己死了
+        spawnDrop(target);              // 人倒下的地方留一包弹药，强敌还可能带枪
         state.enemies = state.enemies.filter(function (e) { return e.id !== target.id; });
       }
     } else {
@@ -2181,6 +2477,7 @@
     if (!state || state.over) return;
     var mine = myAgent();
     if (!mine || !mine.alive || mine.wslot === slot) return;
+    if (slot === 'loot' && !mine.loot) { toast('身上还没缴获到枪'); return; }
     if (isHost) hostSwap(mine, { slot: slot });
     else Net.send({ t: 'action', act: 'swap', by: me.name, slot: slot });
   }
@@ -3167,6 +3464,7 @@
 
     // ---- 9.7 脚边有能搜的东西：头顶飘 [F] ----
     drawUseHint();
+    drawDrops(vis);
 
     // ---- 10. 单位（坐标是插值出来的，所以是"走"过去不是"跳"过去）----
     for (var n = 0; n < state.enemies.length; n++) {
@@ -3915,7 +4213,14 @@
     var mine = myAgent();
     if (!mine || !mine.alive) return;
     var t = touchTarget(mine);
-    if (!t) return;
+    var loot = null;
+    if (t) {
+      // 任务物件优先
+    } else {
+      loot = lootNear(mine);
+      if (!loot) return;
+      t = { cells: loot.cells, kind: 'loot', type: loot.type, id: 'L' + loot.i };
+    }
 
     // 锚点 = 贴着玩家那一格，柜子横着占两格才不会歪到边上
     var anc = null;
@@ -3925,15 +4230,19 @@
     }
     if (!anc) return;
 
-    var used = !!(state.objOp && state.objOp[t.id] === state.turn);
-    var cost = t.kind === 'doc' ? SEARCH_AP : (t.kind === 'sabotage' ? PLANT_AP : HACK_AP);
+    var used = loot ? !!(state.lootOp && state.lootOp[loot.i] === state.turn)
+                    : !!(state.objOp && state.objOp[t.id] === state.turn);
+    var cost = t.kind === 'doc' ? SEARCH_AP
+             : (t.kind === 'sabotage' ? PLANT_AP : (t.kind === 'loot' ? LOOT_AP : HACK_AP));
     var label, col, showKey;
     if (used) {
       label = '这回合已动过'; col = 'rgba(140,160,180,'; showKey = false;
     } else if (mine.ap < cost) {
       label = 'AP 不足'; col = 'rgba(255,179,71,'; showKey = false;
     } else {
-      label = t.kind === 'doc' ? '搜查' : (t.kind === 'sabotage' ? '贴炸药' : '接入');
+      label = t.kind === 'doc' ? '搜查'
+            : (t.kind === 'sabotage' ? '贴炸药'
+            : (t.kind === 'loot' ? ((SOP.LOOT_PROPS[t.type] && SOP.LOOT_PROPS[t.type].label) || '翻找') : '接入'));
       col = 'rgba(78,225,160,'; showKey = true;
     }
 
@@ -3991,6 +4300,46 @@
     ctx.restore();
   }
 
+  /* 地上的缴获品：子弹画个小菱形（颜色 = 口径），枪画个黄圈 */
+  function drawDrops(vis) {
+    if (!state || !state.drops || !state.drops.length) return;
+    var C = SOP.CELL;
+    for (var i = 0; i < state.drops.length; i++) {
+      var d = state.drops[i];
+      var gi = SOP.idx(d.x, d.y);
+      if (vis && !vis[gi] && !remember[gi]) continue;
+      var cx = d.x * C + C / 2, cy = d.y * C + C / 2;
+      ctx.save();
+      if (d.gun) {
+        var pulse = 0.55 + 0.45 * Math.sin(frame * 0.09 + i);
+        ctx.fillStyle = 'rgba(255,214,102,0.16)';
+        ctx.strokeStyle = 'rgba(255,214,102,' + pulse.toFixed(2) + ')';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(cx, cy, C * 0.30, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffd666';
+        ctx.fillRect(cx - C * 0.19, cy - C * 0.035, C * 0.38, C * 0.07);
+        ctx.fillRect(cx + C * 0.04, cy - C * 0.15, C * 0.10, C * 0.12);
+      } else {
+        var col = '#8fa6bb', cal;
+        for (cal in d.ammo) { if (SOP.AMMO[cal]) { col = SOP.AMMO[cal].color; break; } }
+        var s = C * 0.14;
+        ctx.fillStyle = col;
+        ctx.globalAlpha = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy - s);
+        ctx.lineTo(cx + s, cy);
+        ctx.lineTo(cx, cy + s);
+        ctx.lineTo(cx - s, cy);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
   /* 鼠标指着哪儿，就在底部报这是什么 */
   function drawHoverInfo() {
     if (!hover || hover.x < 0 || !mapObj || !SOP.inb(hover.x, hover.y)) return;
@@ -4018,6 +4367,12 @@
       } else {
         label = propName(pr);
         desc = PROP_DESC[pr.type] || '';
+        var Lz = findLootByProp(pi);
+        if (Lz) {
+          desc = Lz.bag.length
+            ? '站旁边按 F 翻一把 · -' + LOOT_AP + ' AP · 里面有什么，翻之前谁也看不见'
+            : '已经翻空了';
+        }
       }
     } else if (mapObj.map[i] === T.DOOR) {
       if (mapObj.block[i]) { label = '门口（封死）'; desc = '门后头砌上了，进不去'; }
@@ -4386,9 +4741,11 @@
       title: '操作键位',
       rows: [
         { key: 'WASD',  name: '走位',     desc: '一格 1 AP，方向键也行；点地面也会自己找最近的走法' },
-        { key: 'F',     name: '动手',     desc: '对脚边最近的物件下手：搜查文件 / 接入终端 / 贴炸药（站到旁边才亮）' },
+        { key: 'F',     name: '动手',     desc: '对脚边最近的物件下手：搜查文件 / 接入终端 / 贴炸药；身边没有任务物件时，就翻桌子木箱' },
         { key: 'E',     name: '开关门',   desc: '站到门边开合，不花 AP，一回合一次' },
         { key: '123',   name: '换武器',   desc: '1 主武器 · 2 副武器 · 3 匕首' },
+        { key: 'G',     name: '缴获枪',   desc: '从尸体上捡到的枪在第四个枪位，切进切出都不花 AP，但备弹只能靠自己捡' },
+        { key: '弹袋',  name: '弹袋',     desc: '捡到的子弹先补同口径的枪，补不进去就记在弹袋，换弹时自动顶上' },
         { key: 'R',     name: '换弹',     desc: '把弹匣压满，一回合一次' },
         { key: 'Q',     name: '探身',     desc: 'AP 用完后靠墙角/门框伸出去一格看，开火即暴露' },
         { key: 'X',     name: '收探身',   desc: '把探出去的身位收回来' },
@@ -4423,12 +4780,12 @@
     {
       title: '场景物件',
       rows: [
-        { prop: 'desk',    desc: '低矮 · 可翻越（一次 -2 AP）' },
-        { prop: 'table',   desc: '低矮 · 可翻越（一次 -2 AP）' },
-        { prop: 'crate',   desc: '低矮 · 可翻越（一次 -2 AP）' },
+        { prop: 'desk',    desc: '低矮 · 可翻越（一次 -2 AP） · 按 F 翻抽屉 1 次，偏道具' },
+        { prop: 'table',   desc: '低矮 · 可翻越（一次 -2 AP） · 按 F 翻桌面 1 次，偏道具' },
+        { prop: 'crate',   desc: '低矮 · 可翻越（一次 -2 AP） · 按 F 撬开能翻 2 次，偏弹药' },
         { prop: 'chair',   desc: '能站，不挡路' },
         { prop: 'plant',   desc: '装饰，不挡路' },
-        { prop: 'cabinet', desc: '高 · 挡视线，翻不过' },
+        { prop: 'cabinet', desc: '高 · 挡视线，翻不过 · 按 F 翻 2 次，偏道具和子弹' },
         { prop: 'rack',    desc: '高 · 挡视线，翻不过' },
         { prop: 'server',  desc: '高 · 挡视线，翻不过' }
       ]
@@ -4728,11 +5085,42 @@
         ((SOP.shotApCost ? SOP.shotApCost(wk) : 1) > 1 ? '　开火 ' + SOP.shotApCost(wk) + ' AP' : '') +
         (w.burst ? '　连射 1~3' : '') + '</div>' +
         ammo;
+      if (mine.loot) {
+        var lw = SOP.WEAPONS[mine.loot.key];
+        info += '<div style="color:#ffd666;">缴获 ' + lw.name + '　弹匣 ' + mine.loot.mag + '/' + lw.mag +
+                '　备弹 ' + mine.loot.reserve +
+                (mine.wslot === 'loot' ? '　· 手里拿着' : '　· 按 G 换上（0 AP）') + '</div>';
+      }
+      var spareTxt = [];
+      if (mine.spare) {
+        for (var ci = 0; ci < SOP.AMMO_ORDER.length; ci++) {
+          var ck = SOP.AMMO_ORDER[ci];
+          if (mine.spare[ck] > 0) {
+            spareTxt.push((SOP.AMMO[ck] ? SOP.AMMO[ck].name : ck) + ' ×' + mine.spare[ck]);
+          }
+        }
+      }
+      if (spareTxt.length) {
+        info += '<div style="color:#8fa6bb;font-size:12px;">弹袋 ' + spareTxt.join('　') + '</div>';
+      }
       if (sniperOnMe(mine)) {
         info += '<div style="color:#ff6b6b;">🎯 被狙击手瞄着 · 挪一格就能躲</div>';
       }
     }
     el('meInfo').innerHTML = info;
+
+    // 缴获了枪才亮出第四个枪位按钮
+    var b4 = el('btnW4');
+    if (b4) {
+      if (mine && mine.loot) {
+        b4.style.display = '';
+        b4.textContent = '缴获·' + SOP.WEAPONS[mine.loot.key].name;
+        b4.style.color = mine.wslot === 'loot' ? '#ffd666' : '';
+        b4.style.borderColor = mine.wslot === 'loot' ? '#8a6a25' : '';
+      } else {
+        b4.style.display = 'none';
+      }
+    }
 
     // 目标方位
     var objBox = el('objInfo');
@@ -4888,6 +5276,9 @@
     // 点任务物件（桌子/文件柜/机柜）= 搜查 / 接入；站得远就自己给提示
     var tg = targetAt(c.x, c.y);
     if (tg) { doUse(tg.id); return; }
+    // 点木箱 / 抽屉 / 文件柜 = 翻一把（站得远就自己给提示）
+    var lpi = mapObj && mapObj.propOf ? mapObj.propOf[SOP.idx(c.x, c.y)] : -1;
+    if (lpi >= 0 && findLootByProp(lpi)) { doLootProp(lpi); return; }
     // 点门 = 独立发起一次开关门动作（要站在旁边、不花 AP）；其余照旧走位
     if (mapObj && mapObj.map[SOP.idx(c.x, c.y)] === T.DOOR && doorGroup(c.x, c.y).length) {
       doToggleDoor(c.x, c.y);
@@ -4943,6 +5334,7 @@
     var k = (ev.key || '').toLowerCase();
     if (k === 'e') { ev.preventDefault(); doDoorAction(); return; }
     if (k === 'f') { ev.preventDefault(); doUse(); return; }
+    if (k === 'g') { ev.preventDefault(); doSwap('loot'); return; }
     if (k === 'w' || k === 'arrowup') { ev.preventDefault(); tryStep(0, -1); return; }
     if (k === 's' || k === 'arrowdown') { ev.preventDefault(); tryStep(0, 1); return; }
     if (k === 'a' || k === 'arrowleft') { ev.preventDefault(); tryStep(-1, 0); return; }
@@ -5008,6 +5400,7 @@
   el('btnW1').addEventListener('click', function () { doSwap('primary'); });
   el('btnW2').addEventListener('click', function () { doSwap('secondary'); });
   el('btnW3').addEventListener('click', function () { doSwap('knife'); });
+  if (el('btnW4')) el('btnW4').addEventListener('click', function () { doSwap('loot'); });
   el('btnReload').addEventListener('click', doReload);
   if (el('btnEquip')) el('btnEquip').addEventListener('click', openEquip);
   if (el('epCancel')) el('epCancel').addEventListener('click', closeEquip);
