@@ -63,8 +63,8 @@ var Net = (function () {
           bc = new BroadcastChannel('shadow-ops-' + roomCode);
         } catch (e) {
           return Promise.reject(new Error(
-            '这个浏览器不支持同机联机（缺 BroadcastChannel）：换 Chrome / Edge / Firefox 打开，' +
-            '或者去 index.html 玩单机版'));
+            '这个浏览器不支持同机联机（缺 BroadcastChannel）。' +
+            '换 Chrome / Edge / Firefox 打开，或者就在 online.html 直接建一个单人房——单人也能玩完一整局'));
         }
         bc.onmessage = function (ev) {
           if (handler) handler(ev.data);

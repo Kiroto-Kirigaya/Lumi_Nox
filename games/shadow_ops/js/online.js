@@ -745,17 +745,20 @@
       var d = state.drops[i];
       if (d.x !== a.x || d.y !== a.y) continue;
       var got = [], cal;
-      for (cal in d.ammo) {
-        if (!d.ammo.hasOwnProperty(cal) || d.ammo[cal] <= 0) continue;
-        grantAmmo(a, cal, d.ammo[cal]);
-        got.push((SOP.AMMO[cal] ? SOP.AMMO[cal].name : cal) + ' ×' + d.ammo[cal]);
-      }
+      /* 先换枪、再分弹药。缴获枪会整槽顶掉原来的 loot 槽，
+         要是先 grantAmmo，同口径的子弹会被记到那把马上要丢掉、连同一起消失的枪上，
+         日志写着「捡到 6 发」，实际哪儿都找不着。 */
       if (d.gun) {
         var r = takeGun(a, d.gun);
         if (r) {
           got.push('缴获 ' + r.name + '（弹匣满 · 备弹 0 · G 切枪 0 AP）' +
                    (r.old ? '，原来的 ' + r.old + ' 丢下了' : ''));
         }
+      }
+      for (cal in d.ammo) {
+        if (!d.ammo.hasOwnProperty(cal) || d.ammo[cal] <= 0) continue;
+        grantAmmo(a, cal, d.ammo[cal]);
+        got.push((SOP.AMMO[cal] ? SOP.AMMO[cal].name : cal) + ' ×' + d.ammo[cal]);
       }
       state.drops.splice(i, 1);
       if (got.length) {
@@ -848,7 +851,7 @@
         id: name, cls: cls,
         x: sp[0], y: sp[1],
         ap: AP_MAX, hp: SOP.CLASSES[cls].hp, maxHp: SOP.CLASSES[cls].hp,
-        alive: true, ready: false, absent: false,
+        alive: true, ready: false, absent: false, forced: 0,
         wslot: lo.wslot,
         primary: lo.primary,
         secondary: lo.secondary,
@@ -1242,6 +1245,8 @@
     var w = SOP.WEAPONS[slot.key];
     if (!w || w.mag === 0) { reject(a); return; }
     if (slot.mag >= w.mag) { reject(a); return; }
+    /* 先把 AP 查完再动库存：动作被拒的时候，弹匣 / 备弹 / 弹袋一个数都不能变 */
+    if (a.ap < w.reload) { reject(a); return; }
     // 备弹打空了，就从弹袋里同口径的那点存货顶上
     if (slot.reserve <= 0 && a.spare && a.spare[w.ammo] > 0) {
       var give = Math.min(w.reserve, a.spare[w.ammo]);
@@ -1250,7 +1255,6 @@
       if (a.spare[w.ammo] <= 0) delete a.spare[w.ammo];
     }
     if (slot.reserve <= 0) { reject(a); return; }
-    if (a.ap < w.reload) { reject(a); return; }
 
     var need = w.mag - slot.mag;
     var take = Math.min(need, slot.reserve);
@@ -2308,6 +2312,7 @@
       if (state.agents[r].alive) {
         state.agents[r].ap = AP_MAX;
         state.agents[r].ready = false;
+        state.agents[r].forced = 0;       // 房主托管只管上一回合，别赖到这一回合来
         state.agents[r].peek = null;      // 新回合，探出去的头先收回来
         state.agents[r].peekUsed = false;
       }
@@ -3697,6 +3702,7 @@
 
   function drawEndOverlay(now) {
     var win = state.over === 'win';
+    var abort = state.over === 'abort';   // 房主手动收尾：不算赢，也不算输
     var h = END_BAND_H;
     var top = VH / 2 - h / 2;
     var g = ctx;
@@ -3707,34 +3713,39 @@
 
     var pulse = 1;
     if (win) drawWinRain(g, now, top, h);
-    else pulse = drawLoseAlarm(g, now, top, h);
+    else if (!abort) pulse = drawLoseAlarm(g, now, top, h);
 
     /* 上下边线：赢是稳住不动的绿线，输是跟着灯一起呼吸的红线 */
     g.fillStyle = win
       ? 'rgba(78,225,160,0.55)'
-      : 'rgba(255,93,93,' + (0.10 + 0.80 * pulse).toFixed(3) + ')';
+      : (abort ? 'rgba(140,163,184,0.45)'
+               : 'rgba(255,93,93,' + (0.10 + 0.80 * pulse).toFixed(3) + ')');
     g.fillRect(0, top, VW, 2);
     g.fillRect(0, top + h - 2, VW, 2);
 
-    var txt = win ? '任务完成' : '行动失败';
+    var txt = win ? '任务完成' : (abort ? '本局中止' : '行动失败');
     g.font = 'bold 36px Consolas, "Microsoft YaHei", monospace';
     g.textAlign = 'center';
     g.textBaseline = 'middle';
 
     /* 字底下垫一层暗底，别让数字雨糊在字身上 */
     var tw = g.measureText(txt).width;
-    g.fillStyle = win ? 'rgba(6,9,13,0.66)' : 'rgba(18,4,4,0.30)';
+    g.fillStyle = win ? 'rgba(6,9,13,0.66)'
+      : (abort ? 'rgba(10,14,18,0.40)' : 'rgba(18,4,4,0.30)');
     g.fillRect(VW / 2 - tw / 2 - 30, VH / 2 - 31, tw + 60, 62);
 
-    g.shadowColor = win ? 'rgba(78,225,160,0.9)' : 'rgba(255,64,64,0.95)';
-    g.shadowBlur = win ? 16 : 6 + 30 * pulse;
+    g.shadowColor = win ? 'rgba(78,225,160,0.9)'
+      : (abort ? 'rgba(150,172,192,0.75)' : 'rgba(255,64,64,0.95)');
+    g.shadowBlur = win ? 16 : (abort ? 10 : 6 + 30 * pulse);
     g.fillStyle = win ? '#5cf0b0'
-      : 'rgba(255,' + Math.round(80 + 152 * pulse) + ',' + Math.round(78 + 148 * pulse) + ',1)';
+      : (abort ? '#9fb4c6'
+               : 'rgba(255,' + Math.round(80 + 152 * pulse) + ',' + Math.round(78 + 148 * pulse) + ',1)');
     g.fillText(txt, VW / 2, VH / 2 + 1);
     g.shadowBlur = 0;
 
     if (!win) {
-      g.strokeStyle = 'rgba(255,93,93,' + (0.10 + 0.72 * pulse).toFixed(3) + ')';
+      g.strokeStyle = abort ? 'rgba(140,163,184,0.35)'
+        : 'rgba(255,93,93,' + (0.10 + 0.72 * pulse).toFixed(3) + ')';
       g.lineWidth = 2;
       g.strokeRect(1, top + 3, VW - 2, h - 6);
     }
@@ -5141,7 +5152,8 @@
                 '<span class="dot" style="background:' + (dead ? '#2a3542' : c.color) + '"></span>' +
                 '<span class="nm">' + esc(a.id) + '</span>' +
                 '<span class="ap">' + (dead ? '阵亡' : c.name + ' · ' + a.hp + '/' + a.maxHp + ' · AP' + a.ap +
-                  (a.ready ? ' · ✔' : '') + (a.absent ? ' · 掉线' : '')) + '</span>' +
+                  (a.ready ? ' · ✔' : '') + (a.absent ? ' · 掉线' : '') +
+                  (a.forced === state.turn ? ' · 托管' : '')) + '</span>' +
               '</div>';
     }
     if (!html) html = '<div style="color:#5b7085;font-size:13px;">等待特工接入…</div>';
@@ -5301,7 +5313,14 @@
         var canUse = !!ut && !utUsed && mine.ap >= utCost && !state.over;
         var utLabel;
         if (!ut) {
-          utLabel = '搜索 / 接入 · F（身边没东西）';
+          /* 脚边没有任务物件时，F 会退到「翻家具」那条路上，按钮别再说身边没东西 */
+          var ln2 = lootNear(mine);
+          if (ln2 && !state.over) {
+            utLabel = '翻找' + ((SOP.LOOT_PROPS[ln2.type] && SOP.LOOT_PROPS[ln2.type].label) || '家具') + ' · F（不花 AP）';
+            canUse = true;
+          } else {
+            utLabel = '搜索 / 接入 · F（身边没有能搜的东西）';
+          }
         } else if (utUsed) {
           utLabel = '这回合动过了 · 等下回合';
         } else if (ut.kind === 'doc') {
@@ -5329,6 +5348,11 @@
       var ok = allReady();
       el('btnEnd').style.opacity = (state.over || !ok) ? '0.35' : '1';
       el('btnEnd').textContent = state.over ? '本局已结束' : (ok ? '结算回合' : '等待队友完成行动');
+    }
+    if (el('btnAbort')) {
+      /* 只有"席位里真有人回不来"时才亮，别让这按钮变成随便弃局的捷径 */
+      var goneLobby = state.agents.some(function (x) { return x.alive && x.absent; });
+      el('btnAbort').style.display = (isHost && !state.over && goneLobby) ? 'block' : 'none';
     }
     if (el('btnRestart')) el('btnRestart').style.display = (isHost && state.over) ? 'block' : 'none';
     if (el('clientRestartHint')) el('clientRestartHint').style.display = (!isHost && state.over) ? 'block' : 'none';
@@ -5465,7 +5489,10 @@
       var fa = state.agents[fi];
       if (fa.alive && !fa.ready) {
         fa.ready = true;
-        if (fa.id !== me.name) fa.absent = true;   // 房主自己只是没点准备，不算掉线
+        /* 只管这一回合：记成 forced，回合推进时清掉。
+           以前这里写的是 absent = true，等于把人家永久判成掉线——
+           下一回合他照常走位、房主界面还挂着「掉线」，再点结算又跳过他。 */
+        if (fa.id !== me.name) fa.forced = state.turn;
         names.push(fa.id);
       }
     }
@@ -5474,6 +5501,19 @@
     el('btnForce').style.display = 'none';
     afterChange();
     endTurn();
+  });
+  if (el('btnAbort')) el('btnAbort').addEventListener('click', function () {
+    if (!isHost || !state || state.over) return;
+    var gone = state.agents.filter(function (x) { return x.alive && x.absent; })
+      .map(function (x) { return x.id; });
+    if (!gone.length) return;
+    if (!window.confirm('结束本局？\n\n席位里 ' + gone.join('、') + ' 已经确认回不来了。\n' +
+      '这一局直接中止、进度不保留，结束后可以点「再来一局」重开。')) return;
+    state.over = 'abort';
+    pushNote('⏹ 房主结束了本局（' + gone.join('、') + ' 回不来，剩下的人没法撤离）');
+    setEvent('本局中止');
+    afterChange();
+    updateUI();
   });
   if (el('btnRestart')) el('btnRestart').addEventListener('click', restartRound);
 
@@ -5523,8 +5563,10 @@
   if (el('btnUnpeek')) el('btnUnpeek').addEventListener('click', doUnpeek);
   el('btnReady').addEventListener('click', doReady);
   el('btnQuit').addEventListener('click', function () {
-    Net.leave();
-    location.reload();
+    /* 先喊一声再关通道：以前是 Net.leave() 把通道直接关掉，bye 消息发不出去，
+       房主要等满 12 秒心跳超时才把席位标成掉线。 */
+    if (!isHost && me.name) Net.send({ t: 'bye', name: me.name });
+    setTimeout(function () { Net.leave(); location.reload(); }, 300);
   });
   el('btnCopy').addEventListener('click', function () {
     var text = roomCode || '';
