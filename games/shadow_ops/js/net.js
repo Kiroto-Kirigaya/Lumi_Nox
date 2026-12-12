@@ -62,9 +62,11 @@ var Net = (function () {
         try {
           bc = new BroadcastChannel('shadow-ops-' + roomCode);
         } catch (e) {
+          /* 单人房也走这条通道，所以这里不能建议「就在 online.html 建单人房」——
+             建了也照样报错。没有这项能力就只剩两个选择：换浏览器，或者去单机实验版。 */
           return Promise.reject(new Error(
-            '这个浏览器不支持同机联机（缺 BroadcastChannel）。' +
-            '换 Chrome / Edge / Firefox 打开，或者就在 online.html 直接建一个单人房——单人也能玩完一整局'));
+            '这个浏览器不支持同机联机（缺 BroadcastChannel），单人房也一样要它。' +
+            '请换 Chrome / Edge / Firefox 打开 online.html；只想看地形和视线的话，可以打开 index.html 的单机实验版'));
         }
         bc.onmessage = function (ev) {
           if (handler) handler(ev.data);

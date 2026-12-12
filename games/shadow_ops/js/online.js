@@ -505,6 +505,7 @@
       loadoutLocked: false,          // 战前准备的装备，开局后一动就锁
       loot: [],                      // 可搜刮的家具：{i, type, cells, bag:[...]}，内容建局时就定死
       lootOp: {},                    // 这件家具最近被翻的回合（一回合只翻一下）
+    abandoned: [],                 // 房主确认永久离席的席位（重开时释放，不再带进新局）
       drops: [],                     // 地上的缴获品：{x, y, ammo:{口径:发数}, gun}
       event: null,
       over: null
@@ -836,10 +837,16 @@
     afterChange();
   }
 
-  function addAgent(st, name) {
+  function addAgent(st, name, forceCls) {
     if (st.agents.length >= 3) return null;
-    for (var i = 0; i < SOP.CLASS_ORDER.length; i++) {
-      var cls = SOP.CLASS_ORDER[i];
+    /* 重开时优先沿用原来的职业：中途释放了一个席位，剩下的人不该连枪和职业一起被换掉 */
+    var order = SOP.CLASS_ORDER.slice();
+    if (forceCls && SOP.CLASSES[forceCls]) {
+      var oi = order.indexOf(forceCls);
+      if (oi > 0) { order.splice(oi, 1); order.unshift(forceCls); }
+    }
+    for (var i = 0; i < order.length; i++) {
+      var cls = order[i];
       var used = false;
       for (var j = 0; j < st.agents.length; j++) {
         if (st.agents[j].cls === cls) used = true;
@@ -985,6 +992,10 @@
       lastSeen[m.name] = Date.now();
       if (exist.absent) {
         exist.absent = false;               // 用原代号回来了：席位交还给本人
+        if (state.abandoned) {              // 又被房主确认过离席的，人回来了就别在重开时释放
+          var gi = state.abandoned.indexOf(m.name);
+          if (gi >= 0) state.abandoned.splice(gi, 1);
+        }
         pushNote('🔌 ' + m.name + ' 重新接入了');
       }
       Net.send({ t: 'welcome', to: m.name, state: state });
@@ -1839,16 +1850,24 @@
     if (!isHost || !state) return;
     if (!state.over) { toast('这一局还没结束'); return; }
 
-    var names = [];
-    for (var i = 0; i < state.agents.length; i++) names.push(state.agents[i].id);
+    /* 「结束本局」里被房主确认回不来的席位，重开时不再带进名单——
+       否则新局第 1 回合他又挂在名单上、房主还得等他，等于白中止一次 */
+    var seats = [], dropped = [];
+    var gone = state.abandoned || [];
+    for (var i = 0; i < state.agents.length; i++) {
+      var old = state.agents[i];
+      if (gone.indexOf(old.id) >= 0) dropped.push(old.id);
+      else seats.push({ id: old.id, cls: old.cls });
+    }
 
     state = buildWorld(Math.floor(Math.random() * 1000000000));
-    for (var j = 0; j < names.length; j++) addAgent(state, names[j]);
+    for (var j = 0; j < seats.length; j++) addAgent(state, seats[j].id, seats[j].cls);
 
     uiTier = -1;
     shake.mag = 0;
     fxShots.length = 0;
     fxHits.length = 0;
+    if (dropped.length) pushNote('新一局 · 已释放 ' + dropped.join('、') + ' 的席位');
     pushNote('新一局 · 重新抽取任务');
     Net.send({ t: 'reset' });        // 先告诉客端"要重开了"，随后 broadcast 把新局推过去
     afterChange();
@@ -5316,8 +5335,9 @@
           /* 脚边没有任务物件时，F 会退到「翻家具」那条路上，按钮别再说身边没东西 */
           var ln2 = lootNear(mine);
           if (ln2 && !state.over) {
-            utLabel = '翻找' + ((SOP.LOOT_PROPS[ln2.type] && SOP.LOOT_PROPS[ln2.type].label) || '家具') + ' · F（不花 AP）';
-            canUse = true;
+            utLabel = '翻找' + ((SOP.LOOT_PROPS[ln2.type] && SOP.LOOT_PROPS[ln2.type].label) || '家具') +
+                      ' · F（-' + LOOT_AP + ' AP）';
+            canUse = mine.ap >= LOOT_AP;   // 翻一件家具要 1 AP，按钮别写「不花 AP」
           } else {
             utLabel = '搜索 / 接入 · F（身边没有能搜的东西）';
           }
@@ -5510,7 +5530,9 @@
     if (!window.confirm('结束本局？\n\n席位里 ' + gone.join('、') + ' 已经确认回不来了。\n' +
       '这一局直接中止、进度不保留，结束后可以点「再来一局」重开。')) return;
     state.over = 'abort';
+    state.abandoned = gone.slice();   // 记下来：重开时释放这些席位
     pushNote('⏹ 房主结束了本局（' + gone.join('、') + ' 回不来，剩下的人没法撤离）');
+    pushNote('↩ 重开时会释放 ' + gone.join('、') + ' 的席位，留下的人可以直接开下一局');
     setEvent('本局中止');
     afterChange();
     updateUI();
