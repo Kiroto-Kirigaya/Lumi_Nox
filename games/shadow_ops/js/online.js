@@ -1867,8 +1867,9 @@
     shake.mag = 0;
     fxShots.length = 0;
     fxHits.length = 0;
-    if (dropped.length) pushNote('新一局 · 已释放 ' + dropped.join('、') + ' 的席位');
-    pushNote('新一局 · 重新抽取任务');
+    /* 日志只留一条：notes 上限 4 条，重开时刷两条容易把上一局的战况顶掉 */
+    if (dropped.length) pushNote('新一局 · 已释放 ' + dropped.join('、') + ' 的席位，重新抽取任务');
+    else pushNote('新一局 · 重新抽取任务');
     Net.send({ t: 'reset' });        // 先告诉客端"要重开了"，随后 broadcast 把新局推过去
     afterChange();
   }
@@ -5531,8 +5532,8 @@
       '这一局直接中止、进度不保留，结束后可以点「再来一局」重开。')) return;
     state.over = 'abort';
     state.abandoned = gone.slice();   // 记下来：重开时释放这些席位
-    pushNote('⏹ 房主结束了本局（' + gone.join('、') + ' 回不来，剩下的人没法撤离）');
-    pushNote('↩ 重开时会释放 ' + gone.join('、') + ' 的席位，留下的人可以直接开下一局');
+    /* 只留一条，「重开时释放席位」这句等真重开时再报，免得一次刷满 4 条 */
+    pushNote('⏹ 房主结束了本局（' + gone.join('、') + ' 回不来）');
     setEvent('本局中止');
     afterChange();
     updateUI();
